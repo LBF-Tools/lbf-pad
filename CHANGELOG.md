@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — unreleased
+## 0.4.0 — 2026-12-28
 
 - Right-to-left documents are laid out from the right. Until now only the words were in order: Scintilla accepts its
   right-to-left mode but does not implement it on Windows. Mostly right-to-left documents now open in a RichEdit in
