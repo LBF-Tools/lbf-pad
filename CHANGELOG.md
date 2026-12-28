@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — unreleased
+
+- Right-to-left documents are laid out from the right. Until now only the words were in order: Scintilla accepts its
+  right-to-left mode but does not implement it on Windows. Mostly right-to-left documents now open in a RichEdit in
+  plain-text mode (ADR-009): alignment, punctuation, mixed text, caret, printing and Markdown preview all follow.
+  - A file RichEdit would not keep exactly, or one over 4 MB, stays in the code editor; opening never changes a file.
+  - Find, replace (regular expressions too), go to line, encodings, line ends, sessions and zoom work as before;
+    "Replace all" is one step to undo. Context menu with undo, cut, copy, paste, delete, select all.
+  - A new document turns right-to-left by itself when its first words are.
+  - Always wrapped; no syntax colouring or line numbers there.
+
 ## 0.3.0 — unreleased
 
 - Default-app onboarding (plan §9.3) through the new `lbf-shell::defaults`: per-user capabilities (ProgID

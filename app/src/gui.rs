@@ -3,6 +3,7 @@
 
 use crate::doc::{self, Doc, SaveError, Session, SessionTab};
 use crate::languages::{self, PLAIN};
+use crate::rich::{self, Rich};
 use crate::{TOOL, WINDOW_CLASS, style};
 use lbf_core::{AppPaths, CommonSettings, ThemePref, settings as cfg};
 use lbf_editor::{Editor, msg::*};
@@ -29,6 +30,7 @@ const ID_PREVIEW: u16 = 104;
 const ID_OFFER_TEXT: u16 = 105;
 const ID_OFFER_MAKE: u16 = 106;
 const ID_OFFER_LATER: u16 = 107;
+const ID_RICH: u16 = 108;
 const ID_FIND_WHAT: u16 = 110;
 const ID_FIND_WITH: u16 = 111;
 const ID_FIND_NEXT: u16 = 112;
@@ -130,6 +132,10 @@ const CMD_EXIT: u16 = 299;
 
 const MSG_NAV: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_PICS: u32 = lbf_ui::WM_TOOL + 2;
+const MSG_RICH_MENU: u32 = lbf_ui::WM_TOOL + 3;
+const MSG_GUESS_RTL: u32 = lbf_ui::WM_TOOL + 4;
+/// A new document turns right-to-left by itself while it is at most this long (bytes).
+const GUESS_RTL_BYTES: isize = 64;
 const TIMER_PREVIEW: usize = 1;
 /// Pictures larger than this are not shown in the preview.
 const MAX_PICTURE: u64 = 20 * 1024 * 1024;
@@ -289,6 +295,15 @@ pub fn run(paths: AppPaths, common: CommonSettings, files: Vec<String>, no_sessi
     lbf_ui::run();
 }
 
+/// '\n' line ends → the document's.
+fn with_eol(text: &str, eol: Eol) -> String {
+    match eol {
+        Eol::CrLf => text.replace('\n', "\r\n"),
+        Eol::Lf => text.to_string(),
+        Eol::Cr => text.replace('\n', "\r"),
+    }
+}
+
 fn colorref(bgr: u32) -> COLORREF {
     COLORREF(bgr)
 }
@@ -324,9 +339,19 @@ impl App {
         // Paper is white: print with the light colours even when the editor is dark.
         let d = &self.docs[self.active];
         if self.dark() {
-            style::apply(self.ed(), d.lang, false, &self.settings.font, self.settings.font_size);
+            match d.rich {
+                Some(r) => {
+                    let p = style::palette(false);
+                    r.style(p.fg, p.bg, &self.settings.font, self.settings.font_size);
+                }
+                None => style::apply(self.ed(), d.lang, false, &self.settings.font, self.settings.font_size),
+            }
         }
-        let r = crate::print::print(self.ed(), dc, &title, &label, output);
+        let source = match d.rich {
+            Some(r) => crate::print::Source::Rich(r),
+            None => crate::print::Source::Code(self.ed()),
+        };
+        let r = crate::print::print(source, dc, &title, &label, output);
         if self.dark() {
             self.apply_doc_style();
         }
@@ -383,7 +408,7 @@ impl App {
         }
         let Some(view) = self.preview else { return };
         let base = self.docs[self.active].path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-        let doc = lbf_richdoc::markdown_doc(&self.ed().text(), base.as_deref());
+        let doc = lbf_richdoc::markdown_doc(&self.active_text(), base.as_deref());
         let pal = lbf_ui::theme::palette();
         let rgb = |c: COLORREF| (c.0 as u8, (c.0 >> 8) as u8, (c.0 >> 16) as u8);
         // Local pictures only: a preview never contacts a web server.
@@ -428,7 +453,10 @@ impl App {
     fn sync_preview_scroll(&self) {
         let Some(view) = self.preview.filter(|_| self.preview_visible()) else { return };
         let ed = self.ed();
-        let (top, lines) = (ed.send(SCI_GETFIRSTVISIBLELINE, 0, 0), ed.send(SCI_GETLINECOUNT, 0, 0).max(1));
+        let (top, lines) = match self.rich() {
+            Some(r) => r.scroll(),
+            None => (ed.send(SCI_GETFIRSTVISIBLELINE, 0, 0), ed.send(SCI_GETLINECOUNT, 0, 0).max(1)),
+        };
         // SAFETY: messages to our own control.
         unsafe {
             let total = SendMessageW(view.0, EM_GETLINECOUNT, None, None).0.max(1);
@@ -438,10 +466,135 @@ impl App {
         }
     }
 
+    // ---- right-to-left documents ------------------------------------------------
+
+    /// The active document's right-to-left editor, if it has one.
+    fn rich(&self) -> Option<Rich> {
+        self.docs.get(self.active).and_then(|d| d.rich)
+    }
+
+    /// The active document's text, with the document's line ends.
+    fn active_text(&self) -> String {
+        match self.rich() {
+            Some(r) => with_eol(&r.text(), self.docs[self.active].eol),
+            None => self.ed().text(),
+        }
+    }
+
+    fn focus_editor(&self) {
+        match self.rich() {
+            Some(r) => r.0.focus(),
+            None => Ctl(self.ed().0).focus(),
+        }
+    }
+
+    /// Moves the active document into a right-to-left editor. Documents that are too long, or that RichEdit would
+    /// not keep exactly, stay where they are.
+    fn enter_rich(&mut self, w: Win) {
+        let (i, ed) = (self.active, self.ed());
+        self.docs[i].rtl = true;
+        if self.docs[i].rich.is_some() {
+            return;
+        }
+        let text = ed.text();
+        let rich = if text.len() <= rich::MAX_CHARS { Rich::create(w, ID_RICH, MSG_RICH_MENU) } else { None };
+        if let Some(r) = rich {
+            // At its final size before the text comes in: RichEdit keeps scroll positions from a tiny first layout.
+            let c = w.client_rect();
+            r.0.set_rect(Rect::new(0, self.strip.h, c.w, (c.h - self.strip.h - w.s(26)).max(w.s(40))));
+            let p = style::palette(self.dark());
+            r.style(p.fg, p.bg, &self.settings.font, self.settings.font_size);
+            if r.load(&text) {
+                let at = |m: u32| rich::to_cp(&rich::normalize(&text[..(ed.send(m, 0, 0).max(0) as usize).min(text.len())]), usize::MAX);
+                r.select(at(SCI_GETSELECTIONSTART), at(SCI_GETSELECTIONEND));
+                self.docs[i].rich = Some(r);
+                // From here on notifications of the scratch document are ignored.
+                ed.set_text("");
+                ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
+            } else {
+                r.0.destroy();
+            }
+        }
+        self.apply_doc_style();
+        self.refresh_chrome(w);
+        self.update_preview(w);
+    }
+
+    /// Moves the active document back into the code editor.
+    fn leave_rich(&mut self, w: Win) {
+        let (i, ed) = (self.active, self.ed());
+        self.docs[i].rtl = false;
+        if let Some(r) = self.docs[i].rich {
+            let text = r.text();
+            let (from, to) = r.selection();
+            let eol = self.docs[i].eol;
+            let at = |cp: i32| with_eol(&text[..rich::to_byte(&text, cp)], eol).len();
+            ed.set_text(&with_eol(&text, eol));
+            ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
+            if !self.docs[i].modified {
+                ed.send(SCI_SETSAVEPOINT, 0, 0);
+            }
+            ed.send(SCI_SETSEL, at(from), at(to) as isize);
+            self.docs[i].rich = None;
+            r.0.destroy();
+        }
+        self.apply_doc_style();
+        self.refresh_chrome(w);
+    }
+
+    /// Lets the code editor search the right-to-left document: its text and selection go into the scratch document.
+    /// Returns the text, or None when the code editor holds the document itself.
+    fn lend_text(&self) -> Option<(Rich, String)> {
+        let r = self.rich()?;
+        let text = r.text();
+        let (from, to) = r.selection();
+        let ed = self.ed();
+        ed.set_text(&text);
+        ed.send(SCI_SETSEL, rich::to_byte(&text, from), rich::to_byte(&text, to) as isize);
+        Some((r, text))
+    }
+
+    /// After a command changed or moved something in the right-to-left editor. Its own notifications do not get
+    /// through then: they are sent while the command is still being handled.
+    fn rich_changed(&mut self, w: Win) {
+        let Some(r) = self.rich() else { return };
+        let d = &mut self.docs[self.active];
+        if r.is_modified() && !d.modified {
+            d.modified = true;
+            self.refresh_chrome(w);
+        }
+        if self.preview_visible() {
+            w.set_timer(TIMER_PREVIEW, 250);
+        }
+    }
+
+    fn rich_menu(&mut self, w: Win) {
+        let Some(r) = self.rich() else { return };
+        let labels = [tr("edit-undo"), tr("edit-cut"), tr("edit-copy"), tr("edit-paste"), tr("edit-delete"), tr("edit-select-all")];
+        let mut items: Vec<lbf_ui::tray::MenuItem> = labels.iter().enumerate().map(|(i, s)| Some((i as u16 + 1, s.as_str()))).collect();
+        items.insert(5, None);
+        items.insert(1, None);
+        match lbf_ui::tray::popup_menu(w.hwnd, &items) {
+            Some(1) => r.undo(),
+            Some(2) => r.cut(),
+            Some(3) => r.copy(),
+            Some(4) => r.paste(),
+            Some(5) => r.delete(),
+            Some(6) => r.select_all(),
+            _ => {}
+        }
+        self.rich_changed(w);
+        self.update_status();
+        r.0.focus();
+    }
+
     // ---- documents ------------------------------------------------------------
 
     fn save_view_state(&mut self) {
         let ed = self.ed();
+        if self.rich().is_some() {
+            return; // each right-to-left editor keeps its own
+        }
         if let Some(d) = self.docs.get_mut(self.active) {
             d.first_line = ed.send(SCI_GETFIRSTVISIBLELINE, 0, 0);
             d.sel = (ed.send(SCI_GETSELECTIONSTART, 0, 0), ed.send(SCI_GETSELECTIONEND, 0, 0));
@@ -453,6 +606,12 @@ impl App {
         let ed = self.ed();
         // Dark scrollbars for the editor (DarkMode_Explorer), light ones otherwise.
         lbf_ui::theme::apply_control(ed.0, lbf_ui::theme::CtlKind::ListView);
+        if let Some(r) = d.rich {
+            lbf_ui::theme::apply_control(r.0.0, lbf_ui::theme::CtlKind::ListView);
+            let p = style::palette(self.dark());
+            r.style(p.fg, p.bg, &self.settings.font, self.settings.font_size);
+            return;
+        }
         style::set_rtl(ed, d.rtl);
         style::apply(ed, d.lang, self.dark(), &self.settings.font, self.settings.font_size);
         ed.send(SCI_SETWRAPMODE, if self.settings.wrap { SC_WRAP_WORD } else { SC_WRAP_NONE }, 0);
@@ -485,7 +644,7 @@ impl App {
         ed.send(SCI_SETFIRSTVISIBLELINE, d.first_line as usize, 0);
         self.refresh_chrome(w);
         self.update_preview(w);
-        Ctl(ed.0).focus();
+        self.focus_editor();
     }
 
     #[allow(clippy::too_many_arguments)] // all are the new document's own properties
@@ -507,8 +666,7 @@ impl App {
         } else {
             0
         };
-        let rtl = doc::mostly_rtl(text);
-        self.docs.push(Doc { path, ptr, encoding, eol, lang, untitled, modified, rtl, first_line: 0, sel: (0, 0) });
+        self.docs.push(Doc { path, ptr, encoding, eol, lang, untitled, modified, rtl: false, rtl_chosen: false, rich: None, first_line: 0, sel: (0, 0) });
         let i = self.docs.len() - 1;
         self.switch_to(w, i);
         ed.set_text(text);
@@ -518,6 +676,9 @@ impl App {
         }
         self.docs[i].modified = modified;
         ed.send(SCI_SETSEL, 0, 0);
+        if doc::mostly_rtl(text) {
+            self.enter_rich(w);
+        }
         self.refresh_chrome(w);
         i
     }
@@ -528,7 +689,8 @@ impl App {
 
     fn is_blank_untitled(&self, i: usize) -> bool {
         let d = &self.docs[i];
-        d.path.is_none() && !d.modified && (i != self.active || self.ed().send(SCI_GETLENGTH, 0, 0) == 0)
+        let empty = || d.rich.map_or_else(|| self.ed().send(SCI_GETLENGTH, 0, 0) == 0, |r| r.is_empty());
+        d.path.is_none() && !d.modified && (i != self.active || empty())
     }
 
     fn open_path(&mut self, w: Win, p: &Path) {
@@ -557,6 +719,9 @@ impl App {
 
     fn release_doc(&mut self, i: usize) {
         let d = self.docs.remove(i);
+        if let Some(r) = d.rich {
+            r.0.destroy();
+        }
         self.ed().send(SCI_RELEASEDOCUMENT, 0, d.ptr);
     }
 
@@ -577,7 +742,7 @@ impl App {
                 }
             }
         };
-        let text = self.ed().text();
+        let text = self.active_text();
         let mut enc = self.docs[i].encoding;
         let result = match doc::write_file(&path, &text, enc) {
             Err(SaveError::Unrepresentable) => {
@@ -602,6 +767,9 @@ impl App {
                     self.apply_doc_style();
                 }
                 self.ed().send(SCI_SETSAVEPOINT, 0, 0);
+                if let Some(r) = self.rich() {
+                    r.set_unmodified();
+                }
                 self.refresh_chrome(w);
                 true
             }
@@ -677,8 +845,13 @@ impl App {
             };
             let mut backup = None;
             if modified {
-                ed.send(SCI_SETDOCPOINTER, 0, self.docs[i].ptr);
-                let text = ed.text();
+                let text = match self.docs[i].rich {
+                    Some(r) => with_eol(&r.text(), self.docs[i].eol),
+                    None => {
+                        ed.send(SCI_SETDOCPOINTER, 0, self.docs[i].ptr);
+                        ed.text()
+                    }
+                };
                 if path.is_none() && text.is_empty() {
                     continue;
                 }
@@ -704,19 +877,32 @@ impl App {
             {
                 let lang = path.as_deref().map(languages::for_path).unwrap_or(&PLAIN);
                 let eol = lbf_text::encoding::detect_eol(&text);
-                let i = self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
-                self.docs[i].rtl = t.rtl;
+                self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
+                self.restore_direction(w, t.rtl);
                 continue;
             }
             if let Some(p) = path
                 && p.exists()
             {
                 self.open_path(w, &p);
+                self.restore_direction(w, t.rtl);
             }
         }
         if !self.docs.is_empty() {
             let a = s.active.min(self.docs.len() - 1);
             self.switch_to(w, a);
+        }
+    }
+
+    /// The direction the active document had last time, where it differs from the guess.
+    fn restore_direction(&mut self, w: Win, rtl: bool) {
+        if self.docs[self.active].rtl != rtl {
+            if rtl {
+                self.enter_rich(w)
+            } else {
+                self.leave_rich(w)
+            }
+            self.docs[self.active].rtl_chosen = true;
         }
     }
 
@@ -742,10 +928,17 @@ impl App {
     fn update_status(&self) {
         let (Some(st), Some(ed)) = (&self.status, self.ed) else { return };
         let Some(d) = self.docs.get(self.active) else { return };
-        let pos = ed.send(SCI_GETCURRENTPOS, 0, 0);
-        let line = ed.send(SCI_LINEFROMPOSITION, pos as usize, 0) + 1;
-        let col = ed.send(SCI_GETCOLUMN, pos as usize, 0) + 1;
-        let zoom = (100 + ed.send(SCI_GETZOOM, 0, 0) * 10).max(10);
+        let (line, col, zoom) = match d.rich {
+            Some(r) => {
+                let (line, col) = r.line_column();
+                (line as isize, col as isize, r.zoom_percent() as isize)
+            }
+            None => {
+                let pos = ed.send(SCI_GETCURRENTPOS, 0, 0);
+                let line = ed.send(SCI_LINEFROMPOSITION, pos as usize, 0) + 1;
+                (line, ed.send(SCI_GETCOLUMN, pos as usize, 0) + 1, (100 + ed.send(SCI_GETZOOM, 0, 0) * 10).max(10))
+            }
+        };
         st.set_text(&tr_args(
             "status",
             &[
@@ -853,7 +1046,13 @@ impl App {
         let ed_h = (client.h - strip_h - status_h - find_h).max(w.s(40));
         // The preview takes the right half (Markdown documents, when switched on).
         let pw = if self.preview_visible() && self.preview.is_some() { client.w / 2 } else { 0 };
-        Ctl(ed.0).set_rect(Rect::new(0, strip_h, client.w - pw, ed_h));
+        let area = Rect::new(0, strip_h, client.w - pw, ed_h);
+        let shown = self.rich();
+        for r in self.docs.iter().filter_map(|d| d.rich) {
+            r.0.show(Some(r) == shown);
+        }
+        Ctl(ed.0).show(shown.is_none());
+        shown.map_or(Ctl(ed.0), |r| r.0).set_rect(area);
         if let Some(p) = &self.preview {
             p.show(pw > 0);
             if pw > 0 {
@@ -906,7 +1105,13 @@ impl App {
         let Some(what) = self.find.as_ref().map(|f| f.what) else { return };
         what.set_cue(&tr(if mode == FindMode::GoTo { "goto-cue" } else { "find-cue" }));
         if mode != FindMode::GoTo {
-            let sel = self.ed().selected_text();
+            let sel = match self.rich() {
+                Some(r) => {
+                    let (text, (from, to)) = (r.text(), r.selection());
+                    text[rich::to_byte(&text, from)..rich::to_byte(&text, to)].to_string()
+                }
+                None => self.ed().selected_text(),
+            };
             if !sel.is_empty() && !sel.contains('\n') {
                 what.set_text(&sel);
             }
@@ -926,7 +1131,7 @@ impl App {
         self.find_mode = None;
         let r = w.client_rect();
         self.do_layout(w, r);
-        Ctl(self.ed().0).focus();
+        self.focus_editor();
     }
 
     fn search_flags(&self) -> usize {
@@ -955,6 +1160,7 @@ impl App {
             return false;
         }
         let ed = self.ed();
+        let lent = self.lend_text();
         ed.send(SCI_SETSEARCHFLAGS, self.search_flags(), 0);
         let (s, e) = (ed.send(SCI_GETSELECTIONSTART, 0, 0), ed.send(SCI_GETSELECTIONEND, 0, 0));
         let len = ed.send(SCI_GETLENGTH, 0, 0);
@@ -964,10 +1170,22 @@ impl App {
         } else {
             self.search_range(bytes, s, 0).or_else(|| self.search_range(bytes, len, 0))
         };
+        if lent.is_some() {
+            ed.set_text("");
+        }
         match hit {
             Some((a, b)) => {
-                ed.send(SCI_SETSEL, a as usize, b);
-                ed.send(SCI_SCROLLCARET, 0, 0);
+                match lent {
+                    Some((r, text)) => {
+                        r.select(rich::to_cp(&text, a as usize), rich::to_cp(&text, b as usize));
+                        r.show_caret();
+                        self.update_status();
+                    }
+                    None => {
+                        ed.send(SCI_SETSEL, a as usize, b);
+                        ed.send(SCI_SCROLLCARET, 0, 0);
+                    }
+                }
                 true
             }
             None => {
@@ -980,10 +1198,11 @@ impl App {
         }
     }
 
-    fn replace_one(&mut self) {
+    fn replace_one(&mut self, w: Win) {
         let Some(f) = &self.find else { return };
         let (what, with) = (f.what.text(), f.with.text());
         let ed = self.ed();
+        let lent = self.lend_text();
         ed.send(SCI_SETSEARCHFLAGS, self.search_flags(), 0);
         let (s, e) = (ed.send(SCI_GETSELECTIONSTART, 0, 0), ed.send(SCI_GETSELECTIONEND, 0, 0));
         // Replace only if the selection is exactly a match.
@@ -992,18 +1211,31 @@ impl App {
             let with_c = std::ffi::CString::new(with.clone()).unwrap_or_default();
             ed.send(if regex { 2195 } else { SCI_REPLACETARGET }, usize::MAX, with_c.as_ptr() as isize);
             let end = ed.send(SCI_GETTARGETEND, 0, 0);
-            ed.send(SCI_SETSEL, end as usize, end);
+            match &lent {
+                Some((r, _)) => {
+                    let new = ed.text();
+                    r.replace_selection(new.get(s as usize..end as usize).unwrap_or_default());
+                }
+                None => {
+                    ed.send(SCI_SETSEL, end as usize, end);
+                }
+            }
+        }
+        if lent.is_some() {
+            ed.set_text("");
+            self.rich_changed(w);
         }
         self.find_step(true);
     }
 
-    fn replace_all(&mut self) {
+    fn replace_all(&mut self, w: Win) {
         let Some(f) = &self.find else { return };
         let (what, with) = (f.what.text(), f.with.text());
         if what.is_empty() {
             return;
         }
         let ed = self.ed();
+        let lent = self.lend_text();
         ed.send(SCI_SETSEARCHFLAGS, self.search_flags(), 0);
         let regex = self.search_flags() & SCFIND_REGEXP != 0;
         let with_c = std::ffi::CString::new(with).unwrap_or_default();
@@ -1022,6 +1254,17 @@ impl App {
             }
         }
         ed.send(2079, 0, 0); // SCI_ENDUNDOACTION
+        if let Some((r, _)) = lent {
+            if count > 0 {
+                let at = r.selection().0;
+                r.replace_everything(&ed.text());
+                r.select(at, at);
+                r.show_caret();
+            }
+            ed.set_text("");
+            ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
+            self.rich_changed(w);
+        }
         if let Some(st) = &self.status {
             st.set_text(&tr_args("replaced", &[("count", Arg::Str(num(count)))]));
             st.set_color(Some(TextColor::Ok));
@@ -1032,9 +1275,14 @@ impl App {
         let Some(f) = &self.find else { return };
         let digits = lbf_text::digits::to_ascii(f.what.text().trim());
         if let Ok(n) = digits.parse::<usize>() {
-            let ed = self.ed();
-            ed.send(SCI_GOTOLINE, n.saturating_sub(1), 0);
-            ed.send(SCI_SCROLLCARET, 0, 0);
+            match self.rich() {
+                Some(r) => r.go_to_line(n.min(i32::MAX as usize) as i32),
+                None => {
+                    let ed = self.ed();
+                    ed.send(SCI_GOTOLINE, n.saturating_sub(1), 0);
+                    ed.send(SCI_SCROLLCARET, 0, 0);
+                }
+            }
             self.hide_find(w);
         }
     }
@@ -1074,6 +1322,9 @@ impl App {
             None,
             Some((CMD_DEFAULT_APP, tr("cmd-default-app"))),
         ];
+        if d.rich.is_some() {
+            items.retain(|i| i.as_ref().is_none_or(|(id, _)| *id != CMD_WRAP)); // always wrapped
+        }
         if is_registered() {
             items.push(Some((CMD_UNREGISTER, tr("cmd-unregister"))));
         }
@@ -1173,13 +1424,20 @@ impl App {
                 self.ed().send(SCI_SETWRAPMODE, if self.settings.wrap { SC_WRAP_WORD } else { SC_WRAP_NONE }, 0);
             }
             CMD_RTL => {
-                let d = &mut self.docs[self.active];
-                d.rtl = !d.rtl;
-                self.apply_doc_style();
+                if self.docs[self.active].rtl {
+                    self.leave_rich(w)
+                } else {
+                    self.enter_rich(w)
+                }
+                self.docs[self.active].rtl_chosen = true;
+                self.focus_editor();
             }
             id if (CMD_EOL_BASE..CMD_EOL_BASE + 3).contains(&id) => {
                 let (eol, mode) = [(Eol::CrLf, SC_EOL_CRLF), (Eol::Lf, SC_EOL_LF), (Eol::Cr, SC_EOL_CR)][(id - CMD_EOL_BASE) as usize];
-                self.docs[self.active].eol = eol;
+                let d = &mut self.docs[self.active];
+                // The right-to-left editor has one kind of line end; the document's is written when saving.
+                d.modified |= d.rich.is_some() && d.eol != eol;
+                d.eol = eol;
                 let ed = self.ed();
                 ed.send(SCI_SETEOLMODE, mode, 0);
                 ed.send(SCI_CONVERTEOLS, mode, 0);
@@ -1200,15 +1458,23 @@ impl App {
                 {
                     let text = lbf_text::encoding::decode_with(&bytes, enc);
                     let ed = self.ed();
+                    if let Some(r) = self.docs[self.active].rich.take() {
+                        r.0.destroy();
+                    }
                     ed.set_text(&text);
                     ed.send(SCI_EMPTYUNDOBUFFER, 0, 0);
                     ed.send(SCI_SETSAVEPOINT, 0, 0);
+                    ed.send(SCI_SETSEL, 0, 0);
                     let d = &mut self.docs[self.active];
                     d.encoding = enc;
                     d.modified = false;
-                    d.rtl = doc::mostly_rtl(&text);
+                    d.rtl = false;
+                    if doc::mostly_rtl(&text) {
+                        self.enter_rich(w);
+                    }
                     self.apply_doc_style();
                     self.refresh_chrome(w);
+                    self.focus_editor();
                 }
             }
             CMD_LANG_SYS | CMD_LANG_EN | CMD_LANG_FA => {
@@ -1332,6 +1598,8 @@ impl Handler for App {
             untitled: 1,
             modified: false,
             rtl: false,
+            rtl_chosen: false,
+            rich: None,
             first_line: 0,
             sel: (0, 0),
         });
@@ -1380,14 +1648,28 @@ impl Handler for App {
             ID_FIND_PREV => {
                 self.find_step(false);
             }
-            ID_REPLACE => self.replace_one(),
-            ID_REPLACE_ALL => self.replace_all(),
+            ID_REPLACE => self.replace_one(w),
+            ID_REPLACE_ALL => self.replace_all(w),
             ID_FIND_CLOSE => self.hide_find(w),
             ID_FIND_WHAT if code == 0x0300 && self.find_mode != Some(FindMode::GoTo) => {
                 if let Some(st) = &self.status {
                     st.set_color(Some(TextColor::Muted));
                 }
             }
+            ID_RICH if code == 0x0300 => {
+                // EN_CHANGE: typed, pasted, undone…
+                if let Some(d) = self.docs.get_mut(self.active).filter(|d| d.rich.is_some()) {
+                    let first = !d.modified;
+                    d.modified = true;
+                    if first {
+                        self.refresh_chrome(w);
+                    }
+                    if self.preview_visible() {
+                        w.set_timer(TIMER_PREVIEW, 250);
+                    }
+                }
+            }
+            ID_RICH if code == 0x0602 => self.sync_preview_scroll(), // EN_VSCROLL
             id if id >= CMD_NEW => self.command(w, id),
             _ => {}
         }
@@ -1406,8 +1688,15 @@ impl Handler for App {
             }
             return Some(LRESULT(0));
         }
+        if nm.idFrom == ID_RICH as usize && nm.code == windows::Win32::UI::Controls::RichEdit::EN_SELCHANGE {
+            self.update_status();
+            return Some(LRESULT(0));
+        }
         if nm.idFrom != ID_EDITOR as usize {
             return None;
+        }
+        if self.rich().is_some() {
+            return Some(LRESULT(0)); // only its scratch document
         }
         match nm.code {
             SCN_SAVEPOINTLEFT | SCN_SAVEPOINTREACHED => {
@@ -1426,6 +1715,16 @@ impl Handler for App {
                 // 1 = the text changed (modification events are off for speed; this one is free).
                 if updated & 1 != 0 && self.preview_visible() {
                     w.set_timer(TIMER_PREVIEW, 250);
+                }
+                // The first words of a new document decide its direction.
+                if updated & 1 != 0
+                    && let Some(d) = self.docs.get(self.active)
+                    && d.path.is_none()
+                    && !d.rtl
+                    && !d.rtl_chosen
+                    && (4..=GUESS_RTL_BYTES).contains(&self.ed().send(SCI_GETLENGTH, 0, 0))
+                {
+                    w.handle().signal(MSG_GUESS_RTL, 0);
                 }
             }
             _ => {}
@@ -1478,6 +1777,13 @@ impl Handler for App {
     fn on_app(&mut self, w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         if msg == MSG_NAV {
             self.on_nav(w, wparam.0 as u32, lparam.0);
+        } else if msg == MSG_RICH_MENU {
+            self.rich_menu(w);
+        } else if msg == MSG_GUESS_RTL {
+            if self.rich().is_none() && !self.docs[self.active].rtl && doc::mostly_rtl(&self.ed().text()) {
+                self.enter_rich(w);
+                self.focus_editor();
+            }
         } else if msg == MSG_PICS {
             // SAFETY: posted with Vec<(String, Option<String>)>.
             let done = unsafe { lbf_ui::post::take::<Vec<(String, Option<String>)>>(lparam) };
@@ -1519,11 +1825,8 @@ impl Handler for App {
     }
 
     fn on_activate(&mut self, _w: Win, active: bool) {
-        if active
-            && self.find_mode.is_none()
-            && let Some(ed) = self.ed
-        {
-            Ctl(ed.0).focus();
+        if active && self.find_mode.is_none() && self.ed.is_some() {
+            self.focus_editor();
         }
     }
 

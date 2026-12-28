@@ -7,7 +7,9 @@
 - Starts in ~40 ms with **~2.4 MB** of memory (Windows 11 Notepad: ~52 MB).
 - **Tabs**, and your session comes back — including **unsaved** text — like modern Notepad, but stored only on your PC.
 - **Encodings done right:** UTF-8 (± BOM), UTF-16, and legacy code pages detected automatically (Windows-1256 Persian/Arabic, Shift-JIS, GBK, Big5, Windows-1251…). Reopen with another encoding; save never silently loses characters.
-- **Persian/Arabic/Hebrew:** right-to-left documents are detected and shown with RTL paragraphs (DirectWrite); toggle per document.
+- **Persian/Arabic/Hebrew:** right-to-left documents are detected (also while you type the first words of a new one) and
+  laid out from the right, with punctuation and Latin words where they belong, on screen and on paper. Switch any
+  document by hand in the ☰ menu. These documents always wrap and have no syntax colouring or line numbers.
 - Syntax colouring for ~30 languages (C/C++, C#, Java, JS/TS, Go, Rust, Python, JSON, Markdown, HTML/XML, CSS, PowerShell, Batch, SQL, YAML, TOML, INI, Makefile, Diff, Shell, Lua, CMake).
 - Find / replace (match case, regex), go to line, word wrap, line endings (CRLF/LF/CR), zoom (Ctrl+wheel).
 - **Markdown preview** beside the text (Ctrl+Shift+M): headings, emphasis, lists and task lists, quotes, code, tables,
@@ -33,6 +35,14 @@
 | Start → window | ~40 ms | ≤ 80 ms |
 | Idle private memory | ~2.4 MB | ≤ 10 MB |
 | Program size | ~2.9 MB | ≤ 3 MB |
+
+## Install
+
+Portable: download the zip from [Releases](https://github.com/LBF-Tools/lbf-pad/releases), extract it anywhere and run
+`lbfpad.exe`. The program is not signed yet, so Windows SmartScreen may warn on first start; `SHA256SUMS` on the release
+page lets you check the download.
+
+## Data
 
 Session data: `%LOCALAPPDATA%\LBF\pad\session.toml` and `session\` (unsaved drafts, UTF-8).
 

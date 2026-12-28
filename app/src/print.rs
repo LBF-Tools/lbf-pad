@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Printing through Scintilla's page formatter: the file name on top, page numbers below, word wrap, no line numbers,
-//! and dark themes printed as dark text on white.
+//! Printing through the editor's own page formatter (Scintilla's, or RichEdit's for right-to-left documents): the file
+//! name on top, page numbers below, word wrap, no line numbers, and dark themes printed as dark text on white.
 
+use crate::rich::Rich;
 use lbf_editor::Editor;
 use std::path::Path;
 use windows::Win32::Foundation::RECT;
@@ -17,6 +18,13 @@ const SCI_SETMARGINWIDTHN: u32 = 2242;
 const SCI_GETLENGTH: u32 = 2006;
 const SC_PRINT_COLOURONWHITE: usize = 3;
 
+/// The editor that holds the document.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Code(Editor),
+    Rich(Rich),
+}
+
 #[repr(C)]
 struct RangeToFormat {
     hdc: HDC,
@@ -29,7 +37,7 @@ struct RangeToFormat {
 
 /// Prints the editor's document on `dc` (a printer DC). `output` sends it to a file instead of the device
 /// (for "Microsoft Print to PDF" and similar). Returns the number of pages.
-pub fn print(ed: Editor, dc: HDC, title: &str, page_label: &dyn Fn(usize) -> String, output: Option<&Path>) -> Result<usize, String> {
+pub fn print(source: Source, dc: HDC, title: &str, page_label: &dyn Fn(usize) -> String, output: Option<&Path>) -> Result<usize, String> {
     let wtitle = lbf_win::wide(title);
     let wout = output.map(lbf_win::wide::wide_path);
     let di = DOCINFOW {
@@ -38,10 +46,13 @@ pub fn print(ed: Editor, dc: HDC, title: &str, page_label: &dyn Fn(usize) -> Str
         lpszOutput: wout.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
         ..Default::default()
     };
-    let margins = ed.send(SCI_GETMARGINWIDTHN, 0, 0);
-    ed.send(SCI_SETMARGINWIDTHN, 0, 0);
-    ed.send(SCI_SETPRINTCOLOURMODE, SC_PRINT_COLOURONWHITE, 0);
-    ed.send(SCI_SETPRINTWRAPMODE, 1, 0);
+    let mut margins = 0;
+    if let Source::Code(ed) = source {
+        margins = ed.send(SCI_GETMARGINWIDTHN, 0, 0);
+        ed.send(SCI_SETMARGINWIDTHN, 0, 0);
+        ed.send(SCI_SETPRINTCOLOURMODE, SC_PRINT_COLOURONWHITE, 0);
+        ed.send(SCI_SETPRINTWRAPMODE, 1, 0);
+    }
     // SAFETY: GDI printing on a DC the caller owns; strings outlive the calls.
     let r = unsafe {
         if StartDocW(dc, &di) <= 0 {
@@ -57,15 +68,23 @@ pub fn print(ed: Editor, dc: HDC, title: &str, page_label: &dyn Fn(usize) -> Str
                 CreateFontW(-line, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, 0, PCWSTR(face.as_ptr()));
             let page = RECT { left: 0, top: 0, right: w, bottom: h };
             let body = RECT { left: mx, top: my + line * 2, right: w - mx, bottom: h - my - line * 2 };
-            let len = ed.send(SCI_GETLENGTH, 0, 0) as i32;
+            let len = match source {
+                Source::Code(ed) => ed.send(SCI_GETLENGTH, 0, 0) as i32,
+                Source::Rich(r) => r.length(),
+            };
             let mut pos = 0;
             let mut n = 0;
             loop {
                 n += 1;
                 StartPage(dc);
-                let fr = RangeToFormat { hdc: dc, target: dc, rc: body, page, min: pos, max: len };
                 let saved = SaveDC(dc);
-                let next = ed.send(SCI_FORMATRANGE, 1, &fr as *const _ as isize) as i32;
+                let next = match source {
+                    Source::Code(ed) => {
+                        let fr = RangeToFormat { hdc: dc, target: dc, rc: body, page, min: pos, max: len };
+                        ed.send(SCI_FORMATRANGE, 1, &fr as *const _ as isize) as i32
+                    }
+                    Source::Rich(r) => r.print_page(dc, (dx, dy), body, page, pos),
+                };
                 let _ = RestoreDC(dc, saved);
                 // Header and footer after the text (Scintilla paints and clips the page as it likes).
                 SelectClipRgn(dc, None);
@@ -87,13 +106,20 @@ pub fn print(ed: Editor, dc: HDC, title: &str, page_label: &dyn Fn(usize) -> Str
                 }
                 pos = next;
             }
-            ed.send(SCI_FORMATRANGE, 0, 0);
+            match source {
+                Source::Code(ed) => {
+                    ed.send(SCI_FORMATRANGE, 0, 0);
+                }
+                Source::Rich(r) => r.print_end(),
+            }
             let _ = DeleteObject(HGDIOBJ(font.0));
             EndDoc(dc);
             Ok(n)
         }
     };
-    ed.send(SCI_SETMARGINWIDTHN, 0, margins);
+    if let Source::Code(ed) = source {
+        ed.send(SCI_SETMARGINWIDTHN, 0, margins);
+    }
     r
 }
 

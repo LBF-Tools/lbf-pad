@@ -21,6 +21,10 @@ pub struct Doc {
     pub modified: bool,
     /// Right-to-left paragraphs (Persian/Arabic/Hebrew documents).
     pub rtl: bool,
+    /// The user chose the direction; it is no longer guessed from the text.
+    pub rtl_chosen: bool,
+    /// The editor of a right-to-left document, which then holds the text; `ptr` is an empty scratch document.
+    pub rich: Option<crate::rich::Rich>,
     /// Saved view state when another tab is active.
     pub first_line: isize,
     pub sel: (isize, isize),

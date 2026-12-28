@@ -6,6 +6,7 @@ mod doc;
 mod gui;
 mod languages;
 mod print;
+mod rich;
 mod style;
 
 use lbf_core::{AppPaths, CommonSettings, ToolInfo, settings as cfg, single_instance};
