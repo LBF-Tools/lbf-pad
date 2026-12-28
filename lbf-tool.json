@@ -1,0 +1,8 @@
+{
+  "name": "LBF Pad",
+  "exe": "lbfpad",
+  "package": "lbf-pad",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Pad"
+}

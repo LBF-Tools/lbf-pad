@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.3.0 — unreleased
+
+- Default-app onboarding (plan §9.3) through the new `lbf-shell::defaults`: per-user capabilities (ProgID
+  `LBF.Pad.Text`, `Applications\lbfpad.exe\SupportedTypes`, `Capabilities\FileAssociations`, `RegisteredApplications`,
+  `OpenWithProgids`) for ~30 text/code types, then `ms-settings:defaultapps?registeredAppUser=LBF%20Pad`. A one-time bar
+  on first start (not in portable mode, not when already chosen; remembered as `default_offered`), menu items to make
+  default and to remove the registration; the registration follows the exe if it moves. `LBF_PAD_OFFER=1` /
+  `LBF_PAD_NO_OFFER=1` force it on/off for tests.
+- Dark-mode check boxes (find bar) now use the dark visual style with readable labels (`lbf-ui`).
+
+## 0.2.0 — unreleased
+
+- Markdown preview pane (Ctrl+Shift+M, remembered): CommonMark with tables, strikethrough and task lists through the new
+  SDK crate `lbf-richdoc` (shared with LBF Mail); local pictures decoded off the UI thread, web pictures never fetched;
+  links open in the browser; updates 250 ms after typing stops (via SCN_UPDATEUI, modification events stay off) and
+  follows the editor's scrolling.
+- Printing: Ctrl+P (system print dialog) and `--print`, `--print-to <printer>`, `--print-output <file>` on the command
+  line; Scintilla page formatting with header (file name) and footer (page number), word wrap, no line numbers, light
+  colours on paper even in the dark theme.
+
+## 0.1.0 — unreleased
+
+- Scintilla 5.7 + Lexilla 5.6 (statically linked, curated lexers), tabs on one view with per-tab documents.
+- Encoding detection (BOM, UTF-8, UTF-16 without BOM, legacy code pages via chardetng); reopen/save with encoding; refuses lossy saves.
+- Automatic RTL paragraphs for Persian/Arabic/Hebrew documents (DirectWrite only then; GDI otherwise for lower memory).
+- Session restore including unsaved drafts; save prompts when closing a modified tab.
+- Find/replace (case, regex), go to line, word wrap, line endings, syntax colouring (~30 languages), light/dark.
+- English and Persian UI.

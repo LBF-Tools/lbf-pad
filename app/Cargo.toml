@@ -1,0 +1,32 @@
+[package]
+name = "lbf-pad"
+description = "LBF Pad — fast, private text editor for Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "lbfpad"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+lbf-win = { workspace = true }
+lbf-core = { workspace = true }
+lbf-i18n = { workspace = true }
+lbf-ui = { workspace = true }
+lbf-text = { workspace = true }
+lbf-editor = { workspace = true }
+lbf-richdoc = { workspace = true }
+lbf-shell = { workspace = true }
+serde = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Controls_RichEdit", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+lbf-build = { workspace = true }
