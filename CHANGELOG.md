@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 — unreleased
+## 0.4.1 — 2026-12-30
 
 - Fixed: if Windows closed the program while a question was open (for example "Save changes?"), the session with unsaved
   text was not saved.
