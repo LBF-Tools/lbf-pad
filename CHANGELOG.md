@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 — unreleased
+
+- Fixed: if Windows closed the program while a question was open (for example "Save changes?"), the session with unsaved
+  text was not saved.
+- Fixed: files opened from Explorer while a dialog was open were ignored; they open as soon as it is closed.
+
 ## 0.4.0 — 2026-12-28
 
 - Right-to-left documents are laid out from the right. Until now only the words were in order: Scintilla accepts its
