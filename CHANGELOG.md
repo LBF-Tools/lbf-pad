@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2 — unreleased
+
+- **Fixed: unsaved text was lost when Windows signed out, shut down or restarted** (for updates, for example). It was only
+  kept when the window was closed.
+- Fixed: the drafts of the last session were deleted before the new ones were written, so a full disk or a power cut at that
+  moment could lose them. If unsaved text cannot be kept, LBF Pad asks before it closes.
+- Saved documents and settings survive a power cut; a damaged settings or session file is kept as `….toml.broken`, and one that
+  another program holds at the start is no longer replaced.
+- Unsaved text of a portable copy is found again after its folder was moved.
+- Fixed: the tab before the last active one was shown after a restart.
+
 ## 0.4.1 — 2026-12-30
 
 - Fixed: if Windows closed the program while a question was open (for example "Save changes?"), the session with unsaved

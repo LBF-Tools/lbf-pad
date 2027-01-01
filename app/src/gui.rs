@@ -224,6 +224,8 @@ struct App {
     pics_loading: HashSet<String>,
     /// The default-app offer bar: text, "Make default…", "Not now" (None once answered).
     offer: Option<(Ctl, Ctl, Ctl)>,
+    /// Tabs of the last session whose unsaved text could not be read: kept for the next one.
+    unread: Vec<SessionTab>,
 }
 
 pub fn run(paths: AppPaths, common: CommonSettings, files: Vec<String>, no_session: bool, print_job: Option<PrintJob>) {
@@ -252,6 +254,7 @@ pub fn run(paths: AppPaths, common: CommonSettings, files: Vec<String>, no_sessi
         pics: HashMap::new(),
         pics_loading: HashSet::new(),
         offer: None,
+        unread: vec![],
     };
     let spec = WindowSpec {
         class: WINDOW_CLASS.into(),
@@ -829,15 +832,15 @@ impl App {
         self.paths.data_dir.join("session")
     }
 
+    /// Keeps the open documents, unsaved text included, for the next start. The editor may show another document
+    /// afterwards: `switch_to` when the window stays.
     #[allow(clippy::needless_range_loop)] // each iteration switches the editor to docs[i]
-    fn save_session(&mut self, w: Win) {
+    fn save_session(&mut self) -> std::io::Result<()> {
         self.save_view_state();
         let dir = self.session_dir();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
         let ed = self.ed();
-        let original = self.active;
-        let mut tabs = Vec::new();
+        let mut s = Session { tabs: self.unread.clone(), active: 0 };
+        let mut lost = None;
         for i in 0..self.docs.len() {
             let (modified, path, enc, rtl) = {
                 let d = &self.docs[i];
@@ -855,42 +858,64 @@ impl App {
                 if path.is_none() && text.is_empty() {
                     continue;
                 }
-                let f = dir.join(format!("{i}.txt"));
-                if std::fs::write(&f, text).is_ok() {
-                    backup = Some(f.display().to_string());
+                match doc::write_draft(&dir, &text) {
+                    Ok(f) => backup = Some(f.display().to_string()),
+                    Err(e) => lost = Some(e),
                 }
             }
-            tabs.push(SessionTab { path: path.map(|p| p.display().to_string()), backup, encoding: enc.encoding.name().to_string(), bom: enc.bom, rtl });
+            if i == self.active {
+                s.active = s.tabs.len();
+            }
+            s.tabs.push(SessionTab { path: path.map(|p| p.display().to_string()), backup, encoding: enc.encoding.name().to_string(), bom: enc.bom, rtl });
         }
-        let s = Session { tabs, active: original };
-        let _ = cfg::save(&self.paths.data_dir.join("session.toml"), &s);
-        let _ = w;
+        match lost {
+            Some(e) => Err(e), // the last session and its drafts stay
+            None => doc::store_session(&self.paths.data_dir.join("session.toml"), &dir, s),
+        }
+    }
+
+    fn save_window(&mut self, w: Win) {
+        let p = w.placement();
+        self.settings.window = Some(WindowPos { x: p.x, y: p.y, w: p.w, h: p.h, maximized: p.maximized });
+        let _ = cfg::save(&self.paths.settings_file(), &self.settings);
     }
 
     fn restore_session(&mut self, w: Win) {
         let s: Session = cfg::load(&self.paths.data_dir.join("session.toml"));
-        for t in &s.tabs {
+        let mut shown = None;
+        for (n, t) in s.tabs.iter().enumerate() {
             let enc = TextEncoding::from_label(&t.encoding, t.bom).unwrap_or_default();
             let path = t.path.as_ref().map(PathBuf::from);
-            if let Some(b) = &t.backup
-                && let Ok(text) = std::fs::read_to_string(b)
-            {
-                let lang = path.as_deref().map(languages::for_path).unwrap_or(&PLAIN);
-                let eol = lbf_text::encoding::detect_eol(&text);
-                self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
-                self.restore_direction(w, t.rtl);
-                continue;
+            match t.backup.as_ref().map(|b| doc::read_draft(&self.session_dir(), b)) {
+                Some(Ok(text)) => {
+                    let lang = path.as_deref().map(languages::for_path).unwrap_or(&PLAIN);
+                    let eol = lbf_text::encoding::detect_eol(&text);
+                    self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
+                    self.restore_direction(w, t.rtl);
+                    if n <= s.active {
+                        shown = Some(self.active);
+                    }
+                    continue;
+                }
+                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    // In use or damaged: the draft stays for the next start.
+                    self.unread.push(t.clone());
+                    continue;
+                }
+                _ => {}
             }
             if let Some(p) = path
                 && p.exists()
             {
                 self.open_path(w, &p);
                 self.restore_direction(w, t.rtl);
+                if n <= s.active {
+                    shown = Some(self.active);
+                }
             }
         }
-        if !self.docs.is_empty() {
-            let a = s.active.min(self.docs.len() - 1);
-            self.switch_to(w, a);
+        if let Some(i) = shown {
+            self.switch_to(w, i);
         }
     }
 
@@ -1732,7 +1757,7 @@ impl Handler for App {
         Some(LRESULT(0))
     }
 
-    fn on_message(&mut self, w: Win, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn on_message(&mut self, w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         let xy = || ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
         match msg {
             WM_PAINT => {
@@ -1769,6 +1794,13 @@ impl Handler for App {
                     self.new_doc(w);
                 }
                 Some(LRESULT(0))
+            }
+            WM_ENDSESSION if wparam.0 != 0 && self.ed.is_some() && !self.no_session => {
+                // Windows signs out or restarts. It does not close windows first, and ends us as soon as we return.
+                let _ = self.save_session();
+                self.switch_to(w, self.active);
+                self.save_window(w);
+                None
             }
             _ => None,
         }
@@ -1831,12 +1863,18 @@ impl Handler for App {
     }
 
     fn on_close(&mut self, w: Win) -> bool {
-        if self.ed.is_some() && !self.no_session {
-            self.save_session(w);
+        if self.ed.is_some()
+            && !self.no_session
+            && let Err(e) = self.save_session()
+        {
+            self.switch_to(w, self.active);
+            if self.docs.iter().any(|d| d.modified)
+                && dialogs::ask_yes_no(Some(w.hwnd), &tr_args("close-unsaved", &[("msg", Arg::from(e.to_string()))]), &tr("app-title"))
+            {
+                return false;
+            }
         }
-        let p = w.placement();
-        self.settings.window = Some(WindowPos { x: p.x, y: p.y, w: p.w, h: p.h, maximized: p.maximized });
-        let _ = cfg::save(&self.paths.settings_file(), &self.settings);
+        self.save_window(w);
         true
     }
 }

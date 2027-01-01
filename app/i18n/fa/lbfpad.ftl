@@ -29,6 +29,7 @@ not-found = پیدا نشد: { $what }
 replaced = { $count } مورد جایگزین شد
 status = خط { $line }، ستون { $col }  ·  { $enc }  ·  { $eol }  ·  { $lang }  ·  { $zoom }٪
 save-changes = تغییرهای { $name } ذخیره شود؟
+close-unsaved = نگه داشتن متن‌های ذخیره‌نشده ممکن نشد: { $msg } LBF Pad باز بماند تا بتوانید آن‌ها را ذخیره کنید؟
 cannot-encode = برخی نویسه‌های { $name } را نمی‌توان با { $enc } ذخیره کرد. به‌جای آن با UTF-8 ذخیره شود؟
 error-open = باز کردن { $path } ممکن نشد: { $msg }
 error-save = ذخیرهٔ { $path } ممکن نشد: { $msg }

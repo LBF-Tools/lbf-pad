@@ -29,6 +29,7 @@ not-found = Not found: { $what }
 replaced = Replaced { $count } occurrences
 status = Ln { $line }, Col { $col }  ·  { $enc }  ·  { $eol }  ·  { $lang }  ·  { $zoom }%
 save-changes = Save changes to { $name }?
+close-unsaved = Your unsaved text could not be kept: { $msg } Keep LBF Pad open so that you can save it?
 cannot-encode = Some characters in { $name } cannot be saved as { $enc }. Save as UTF-8 instead?
 error-open = Could not open { $path }: { $msg }
 error-save = Could not save { $path }: { $msg }
