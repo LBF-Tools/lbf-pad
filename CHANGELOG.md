@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.2 — unreleased
+## 0.4.2 — 2027-01-01
 
 - **Fixed: unsaved text was lost when Windows signed out, shut down or restarted** (for updates, for example). It was only
   kept when the window was closed.
