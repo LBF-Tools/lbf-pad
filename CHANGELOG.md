@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.3 — unreleased
+## 0.4.3 — 2027-01-01
 
 - **Unsaved text is kept while you write**, about 5 seconds after a change and before every question or menu, so a crash or a
   restart of Windows costs a few seconds of typing at most. Long texts are kept less often (5 seconds more for every megabyte);
