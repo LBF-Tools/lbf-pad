@@ -42,6 +42,17 @@ Portable: download the zip from [Releases](https://github.com/LBF-Tools/lbf-pad/
 `lbfpad.exe`. The program is not signed yet, so Windows SmartScreen may warn on first start; `SHA256SUMS` on the release
 page lets you check the download.
 
+## Uninstall
+
+1. If you made it your text editor: in the menu, choose **Remove LBF Pad from Windows' app lists**.
+2. Close the program and delete the folder you extracted it to.
+3. To delete your settings and data too, delete `%APPDATA%\LBF\pad` and `%LOCALAPPDATA%\LBF\pad`, as far as they exist. They also hold text you have not saved yet.
+
+With a file named `portable` next to the program, its data is in the `data` folder there instead. Preferences shared by all LBF
+tools are in `%APPDATA%\LBF\common.toml`.
+
+[Code signing policy](https://github.com/LBF-Tools/.github/blob/main/CODE_SIGNING.md) · [Privacy](https://github.com/LBF-Tools/.github/blob/main/PRIVACY.md)
+
 ## Data
 
 Session data: `%LOCALAPPDATA%\LBF\pad\session.toml` and `session\` (unsaved drafts, UTF-8), kept every few seconds while you write.
