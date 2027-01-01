@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3 — unreleased
+
+- **Unsaved text is kept while you write**, about 5 seconds after a change and before every question or menu, so a crash or a
+  restart of Windows costs a few seconds of typing at most. Long texts are kept less often (5 seconds more for every megabyte);
+  texts over 16 MB only when the window is closed or Windows restarts.
+- Text that you save or close without saving is removed from the drafts at once.
+
 ## 0.4.2 — 2027-01-01
 
 - **Fixed: unsaved text was lost when Windows signed out, shut down or restarted** (for updates, for example). It was only

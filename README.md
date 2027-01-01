@@ -44,7 +44,7 @@ page lets you check the download.
 
 ## Data
 
-Session data: `%LOCALAPPDATA%\LBF\pad\session.toml` and `session\` (unsaved drafts, UTF-8).
+Session data: `%LOCALAPPDATA%\LBF\pad\session.toml` and `session\` (unsaved drafts, UTF-8), kept every few seconds while you write.
 
 Planned: multi-cursor/column editing, large-file viewer, optional "replace notepad.exe" redirection (opt-in, needs
 administrator rights).

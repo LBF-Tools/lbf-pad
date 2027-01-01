@@ -29,6 +29,15 @@ pub struct Doc {
     /// Saved view state when another tab is active.
     pub first_line: isize,
     pub sel: (isize, isize),
+    /// The file with the unsaved text, as far as it is kept.
+    pub kept: Option<Draft>,
+    /// The text as it was when another tab was opened, until it is kept.
+    pub held: Option<String>,
+}
+
+pub struct Draft {
+    pub file: PathBuf,
+    pub hash: u64,
 }
 
 impl Doc {
@@ -92,7 +101,7 @@ pub fn mostly_rtl(text: &str) -> bool {
 
 // ---- session ------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionTab {
     pub path: Option<String>,
     /// Unsaved content kept in the data folder (UTF-8).
@@ -102,15 +111,39 @@ pub struct SessionTab {
     pub rtl: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
 }
 
-/// Keeps unsaved text in a new file of `dir`. Drafts of the last session stay as they are until the new one is complete.
-pub fn write_draft(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
+pub fn hash(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    h.write(text.as_bytes());
+    h.finish()
+}
+
+/// Keeps unsaved text in `dir`, in the same file as before; nothing is written when it is there already.
+pub fn keep_draft(dir: &Path, text: &str, kept: &mut Option<Draft>) -> std::io::Result<()> {
+    let hash = hash(text);
+    match kept {
+        Some(k) if k.hash == hash && k.file.exists() => {}
+        Some(k) => {
+            std::fs::create_dir_all(dir)?;
+            let tmp = k.file.with_extension("tmp");
+            write_flushed(&tmp, text.as_bytes())?;
+            std::fs::rename(&tmp, &k.file)?;
+            k.hash = hash;
+        }
+        None => *kept = Some(Draft { file: write_draft(dir, text)?, hash }),
+    }
+    Ok(())
+}
+
+/// Keeps unsaved text in a new file of `dir`.
+fn write_draft(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let number = |e: std::io::Result<std::fs::DirEntry>| e.ok()?.path().file_stem()?.to_str()?.parse::<u64>().ok();
     let next = std::fs::read_dir(dir)?.filter_map(number).max().map_or(0, |n| n + 1);
@@ -127,8 +160,10 @@ pub fn read_draft(dir: &Path, backup: &str) -> std::io::Result<String> {
     })
 }
 
-/// Saves the session to `file`, and only then removes the drafts in `dir` that it does not need.
-pub fn store_session(file: &Path, dir: &Path, mut s: Session) -> std::io::Result<()> {
+/// Saves the session to `file`, and only then removes the drafts in `dir` that it does not need. Returns tabs of the last
+/// session that were not known before: they have to be part of every session from now on.
+pub fn store_session(file: &Path, dir: &Path, mut s: Session) -> std::io::Result<Vec<SessionTab>> {
+    let mut found = Vec::new();
     if let Err(e) = cfg::save(file, &s) {
         if e.raw_os_error().is_some() {
             return Err(e);
@@ -136,8 +171,9 @@ pub fn store_session(file: &Path, dir: &Path, mut s: Session) -> std::io::Result
         // Another program held the file when we started, so its tabs were not shown: they come back next time.
         let old: Session = cfg::load(file);
         s.active += old.tabs.len();
-        s.tabs.splice(0..0, old.tabs);
+        s.tabs.splice(0..0, old.tabs.iter().cloned());
         cfg::save(file, &s)?;
+        found = old.tabs;
     }
     let needed: Vec<_> = s.tabs.iter().filter_map(|t| Path::new(t.backup.as_ref()?).file_name()).collect();
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -145,7 +181,7 @@ pub fn store_session(file: &Path, dir: &Path, mut s: Session) -> std::io::Result
             let _ = std::fs::remove_file(f.path());
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -199,11 +235,33 @@ mod tests {
         assert!(store_session(&file, &dir, Session { tabs: vec![tab(&third)], active: 0 }).is_err());
         assert_eq!(drafts(), ["second", "third"]);
         drop(lock);
-        store_session(&file, &dir, Session { tabs: vec![tab(&third)], active: 0 }).unwrap();
+        let found = store_session(&file, &dir, Session { tabs: vec![tab(&third)], active: 0 }).unwrap();
+        assert_eq!(found, [tab(&second)]);
         let s: Session = cfg::load(&file);
         assert_eq!((s.tabs.len(), s.active, drafts().len()), (2, 1, 2));
         // A portable copy in another folder.
         assert_eq!(read_draft(&dir, r"Q:\old place\session\1.txt").unwrap(), "second");
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_draft_keeps_its_file_and_is_only_written_when_it_changed() {
+        let dir = std::env::temp_dir().join(format!("lbfpad-draft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut kept = None;
+        keep_draft(&dir, "one", &mut kept).unwrap();
+        let file = kept.as_ref().unwrap().file.clone();
+        let time = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = time();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        keep_draft(&dir, "one", &mut kept).unwrap();
+        assert_eq!(time(), before);
+        keep_draft(&dir, "دو", &mut kept).unwrap();
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), kept.as_ref().unwrap().file == file), ("دو", true));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Removed by somebody else: written again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        keep_draft(&dir, "دو", &mut kept).unwrap();
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -137,6 +137,11 @@ const MSG_GUESS_RTL: u32 = lbf_ui::WM_TOOL + 4;
 /// A new document turns right-to-left by itself while it is at most this long (bytes).
 const GUESS_RTL_BYTES: isize = 64;
 const TIMER_PREVIEW: usize = 1;
+const TIMER_KEEP: usize = 2;
+/// Unsaved text is kept this soon after a change, longer texts less often (this long for every megabyte).
+const KEEP_MS: u32 = 5000;
+/// Longer texts are only kept when the window is closed or Windows ends.
+const KEEP_BYTES: isize = 16 << 20;
 /// Pictures larger than this are not shown in the preview.
 const MAX_PICTURE: u64 = 20 * 1024 * 1024;
 
@@ -226,6 +231,12 @@ struct App {
     offer: Option<(Ctl, Ctl, Ctl)>,
     /// Tabs of the last session whose unsaved text could not be read: kept for the next one.
     unread: Vec<SessionTab>,
+    /// The last session is back: from now on this one is kept.
+    ready: bool,
+    /// Something may have changed since the session was kept.
+    keep_pending: bool,
+    /// The session as it was saved last.
+    stored: Option<Session>,
 }
 
 pub fn run(paths: AppPaths, common: CommonSettings, files: Vec<String>, no_session: bool, print_job: Option<PrintJob>) {
@@ -255,6 +266,9 @@ pub fn run(paths: AppPaths, common: CommonSettings, files: Vec<String>, no_sessi
         pics_loading: HashSet::new(),
         offer: None,
         unread: vec![],
+        ready: false,
+        keep_pending: false,
+        stored: None,
     };
     let spec = WindowSpec {
         class: WINDOW_CLASS.into(),
@@ -566,12 +580,14 @@ impl App {
             d.modified = true;
             self.refresh_chrome(w);
         }
+        self.keep_soon(w);
         if self.preview_visible() {
             w.set_timer(TIMER_PREVIEW, 250);
         }
     }
 
     fn rich_menu(&mut self, w: Win) {
+        self.keep_now();
         let Some(r) = self.rich() else { return };
         let labels = [tr("edit-undo"), tr("edit-cut"), tr("edit-copy"), tr("edit-paste"), tr("edit-delete"), tr("edit-select-all")];
         let mut items: Vec<lbf_ui::tray::MenuItem> = labels.iter().enumerate().map(|(i, s)| Some((i as u16 + 1, s.as_str()))).collect();
@@ -636,6 +652,7 @@ impl App {
         }
         if i != self.active {
             self.save_view_state();
+            self.hold_text();
         }
         self.active = i;
         let ed = self.ed();
@@ -669,7 +686,22 @@ impl App {
         } else {
             0
         };
-        self.docs.push(Doc { path, ptr, encoding, eol, lang, untitled, modified, rtl: false, rtl_chosen: false, rich: None, first_line: 0, sel: (0, 0) });
+        self.docs.push(Doc {
+            path,
+            ptr,
+            encoding,
+            eol,
+            lang,
+            untitled,
+            modified,
+            rtl: false,
+            rtl_chosen: false,
+            rich: None,
+            first_line: 0,
+            sel: (0, 0),
+            kept: None,
+            held: None,
+        });
         let i = self.docs.len() - 1;
         self.switch_to(w, i);
         ed.set_text(text);
@@ -697,6 +729,7 @@ impl App {
     }
 
     fn open_path(&mut self, w: Win, p: &Path) {
+        self.keep_now();
         if let Some(i) = self.docs.iter().position(|d| d.path.as_deref() == Some(p)) {
             self.switch_to(w, i);
             return;
@@ -774,6 +807,8 @@ impl App {
                     r.set_unmodified();
                 }
                 self.refresh_chrome(w);
+                // The draft is older than the file now: it must not come back.
+                self.keep_now();
                 true
             }
             Err(e) => {
@@ -797,6 +832,7 @@ impl App {
             if i != self.active {
                 self.switch_to(w, i);
             }
+            self.keep_now();
             let q = tr_args("save-changes", &[("name", Arg::from(self.doc_title(i)))]);
             let t = lbf_win::wide(&q);
             let c = lbf_win::wide(&tr("app-title"));
@@ -815,6 +851,7 @@ impl App {
             self.release_doc(0);
             self.active = 0;
             self.switch_to(w, 0);
+            self.keep_now();
             return;
         }
         let next = if i + 1 < self.docs.len() { i + 1 } else { i - 1 };
@@ -824,6 +861,7 @@ impl App {
             self.active -= 1;
         }
         self.refresh_chrome(w);
+        self.keep_now();
     }
 
     // ---- session ---------------------------------------------------------------
@@ -832,46 +870,100 @@ impl App {
         self.paths.data_dir.join("session")
     }
 
-    /// Keeps the open documents, unsaved text included, for the next start. The editor may show another document
-    /// afterwards: `switch_to` when the window stays.
+    /// Keeps the session in a moment. Windows gives no time for it when it restarts while a question is open, and none at all
+    /// after a crash.
+    fn keep_soon(&mut self, w: Win) {
+        if self.ready && !self.no_session && !self.keep_pending {
+            self.keep_pending = true;
+            let len = self.ed().send(SCI_GETLENGTH, 0, 0).clamp(0, KEEP_BYTES) as u32;
+            w.set_timer(TIMER_KEEP, KEEP_MS * (1 + (len >> 20)));
+        }
+    }
+
+    fn keep_now(&mut self) {
+        if std::mem::take(&mut self.keep_pending) {
+            let _ = self.save_session(false); // closing tells when it is not possible
+        }
+    }
+
+    /// The text of the active document, unless it is too long to be kept often.
+    fn text_to_keep(&self) -> Option<String> {
+        let d = self.docs.get(self.active)?;
+        match d.rich {
+            Some(r) => Some(with_eol(&r.text(), d.eol)),
+            None => (self.ed().send(SCI_GETLENGTH, 0, 0) <= KEEP_BYTES).then(|| self.ed().text()),
+        }
+    }
+
+    /// Before another document is shown: what has changed here is kept with the rest.
+    fn hold_text(&mut self) {
+        if self.keep_pending && self.docs.get(self.active).is_some_and(|d| d.modified || d.path.is_none()) {
+            let text = self.text_to_keep();
+            self.docs[self.active].held = text;
+        }
+    }
+
+    /// Keeps the open documents, unsaved text included, for the next start. With `all`, every text is read again; the editor may
+    /// show another document afterwards (`switch_to` when the window stays). Without, it is not touched, and the other
+    /// documents are kept as they were when they were left.
     #[allow(clippy::needless_range_loop)] // each iteration switches the editor to docs[i]
-    fn save_session(&mut self) -> std::io::Result<()> {
+    fn save_session(&mut self, all: bool) -> std::io::Result<()> {
         self.save_view_state();
         let dir = self.session_dir();
         let ed = self.ed();
         let mut s = Session { tabs: self.unread.clone(), active: 0 };
         let mut lost = None;
         for i in 0..self.docs.len() {
-            let (modified, path, enc, rtl) = {
-                let d = &self.docs[i];
-                (d.modified || d.path.is_none(), d.path.clone(), d.encoding, d.rtl)
-            };
-            let mut backup = None;
-            if modified {
+            let held = self.docs[i].held.take();
+            if self.docs[i].modified || self.docs[i].path.is_none() {
                 let text = match self.docs[i].rich {
-                    Some(r) => with_eol(&r.text(), self.docs[i].eol),
-                    None => {
+                    Some(r) if all => Some(with_eol(&r.text(), self.docs[i].eol)),
+                    None if all => {
                         ed.send(SCI_SETDOCPOINTER, 0, self.docs[i].ptr);
-                        ed.text()
+                        Some(ed.text())
                     }
+                    _ if i == self.active => self.text_to_keep(),
+                    _ => held,
                 };
-                if path.is_none() && text.is_empty() {
+                let d = &mut self.docs[i];
+                if let Some(t) = text {
+                    if d.path.is_none() && t.is_empty() {
+                        d.kept = None;
+                    } else if let Err(e) = doc::keep_draft(&dir, &t, &mut d.kept) {
+                        lost = Some(e);
+                    }
+                }
+                if d.path.is_none() && d.kept.is_none() {
                     continue;
                 }
-                match doc::write_draft(&dir, &text) {
-                    Ok(f) => backup = Some(f.display().to_string()),
-                    Err(e) => lost = Some(e),
-                }
+            } else {
+                self.docs[i].kept = None;
             }
             if i == self.active {
                 s.active = s.tabs.len();
             }
-            s.tabs.push(SessionTab { path: path.map(|p| p.display().to_string()), backup, encoding: enc.encoding.name().to_string(), bom: enc.bom, rtl });
+            let d = &self.docs[i];
+            s.tabs.push(SessionTab {
+                path: d.path.as_ref().map(|p| p.display().to_string()),
+                backup: d.kept.as_ref().map(|k| k.file.display().to_string()),
+                encoding: d.encoding.encoding.name().to_string(),
+                bom: d.encoding.bom,
+                rtl: d.rtl,
+            });
         }
-        match lost {
-            Some(e) => Err(e), // the last session and its drafts stay
-            None => doc::store_session(&self.paths.data_dir.join("session.toml"), &dir, s),
+        if let Some(e) = lost {
+            return Err(e); // the last session and its drafts stay
         }
+        if !all && self.stored.as_ref() == Some(&s) {
+            return Ok(());
+        }
+        self.stored = None;
+        let found = doc::store_session(&self.paths.data_dir.join("session.toml"), &dir, s.clone())?;
+        if found.is_empty() {
+            self.stored = Some(s);
+        }
+        self.unread.extend(found);
+        Ok(())
     }
 
     fn save_window(&mut self, w: Win) {
@@ -890,7 +982,10 @@ impl App {
                 Some(Ok(text)) => {
                     let lang = path.as_deref().map(languages::for_path).unwrap_or(&PLAIN);
                     let eol = lbf_text::encoding::detect_eol(&text);
-                    self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
+                    let i = self.add_doc(w, &text, path.clone(), enc, eol, lang, true);
+                    if let Some(n) = t.backup.as_ref().and_then(|b| Path::new(b).file_name()) {
+                        self.docs[i].kept = Some(doc::Draft { file: self.session_dir().join(n), hash: doc::hash(&text) });
+                    }
                     self.restore_direction(w, t.rtl);
                     if n <= s.active {
                         shown = Some(self.active);
@@ -948,6 +1043,7 @@ impl App {
             let rc = RECT { left: self.strip.x, top: self.strip.y, right: self.strip.right(), bottom: self.strip.bottom() };
             let _ = InvalidateRect(Some(w.hwnd), Some(&rc), true);
         }
+        self.keep_soon(w);
     }
 
     fn update_status(&self) {
@@ -1627,6 +1723,8 @@ impl Handler for App {
             rich: None,
             first_line: 0,
             sel: (0, 0),
+            kept: None,
+            held: None,
         });
         self.next_untitled = 2;
         self.switch_to(w, 0);
@@ -1650,6 +1748,7 @@ impl Handler for App {
             // Moved or updated since it registered: keep Windows pointing at this copy.
             with_registration(|a| lbf_shell::defaults::follow_exe(lbf_shell::defaults::SOFTWARE, a));
         }
+        self.ready = true;
         self.refresh_chrome(w);
         if let Some(job) = self.print_job.take() {
             self.run_print_job(w, job);
@@ -1662,6 +1761,11 @@ impl Handler for App {
     }
 
     fn on_command(&mut self, w: Win, id: u16, code: u16) {
+        // Not for notifications of text boxes: a button, a menu or a key. Questions and menus hold up the timer.
+        let command = code <= 1;
+        if command {
+            self.keep_now();
+        }
         match id {
             ID_MENU => self.menu(w),
             ID_OFFER_MAKE => self.make_default(w),
@@ -1689,6 +1793,7 @@ impl Handler for App {
                     if first {
                         self.refresh_chrome(w);
                     }
+                    self.keep_soon(w);
                     if self.preview_visible() {
                         w.set_timer(TIMER_PREVIEW, 250);
                     }
@@ -1697,6 +1802,9 @@ impl Handler for App {
             ID_RICH if code == 0x0602 => self.sync_preview_scroll(), // EN_VSCROLL
             id if id >= CMD_NEW => self.command(w, id),
             _ => {}
+        }
+        if command && self.ed.is_some() {
+            self.keep_soon(w);
         }
     }
 
@@ -1738,6 +1846,9 @@ impl Handler for App {
                     self.sync_preview_scroll();
                 }
                 // 1 = the text changed (modification events are off for speed; this one is free).
+                if updated & 1 != 0 {
+                    self.keep_soon(w);
+                }
                 if updated & 1 != 0 && self.preview_visible() {
                     w.set_timer(TIMER_PREVIEW, 250);
                 }
@@ -1797,7 +1908,7 @@ impl Handler for App {
             }
             WM_ENDSESSION if wparam.0 != 0 && self.ed.is_some() && !self.no_session => {
                 // Windows signs out or restarts. It does not close windows first, and ends us as soon as we return.
-                let _ = self.save_session();
+                let _ = self.save_session(true);
                 self.switch_to(w, self.active);
                 self.save_window(w);
                 None
@@ -1829,8 +1940,10 @@ impl Handler for App {
 
     fn on_timer(&mut self, w: Win, id: usize) {
         w.kill_timer(id);
-        if id == TIMER_PREVIEW {
-            self.update_preview(w);
+        match id {
+            TIMER_PREVIEW => self.update_preview(w),
+            TIMER_KEEP => self.keep_now(),
+            _ => {}
         }
     }
 
@@ -1865,7 +1978,7 @@ impl Handler for App {
     fn on_close(&mut self, w: Win) -> bool {
         if self.ed.is_some()
             && !self.no_session
-            && let Err(e) = self.save_session()
+            && let Err(e) = self.save_session(true)
         {
             self.switch_to(w, self.active);
             if self.docs.iter().any(|d| d.modified)
